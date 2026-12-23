@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { IncomingMessage, ServerResponse } from "node:http";
 import { Socket } from "node:net";
 import path from "node:path";
@@ -16,7 +16,8 @@ import {
 
 afterEach(() => mock.restoreAll());
 
-const mobileSchema = readFileSync(path.resolve(
+const sibling = path.resolve(import.meta.dirname, "..", "..", "Mobile", "src", "lib", "db", "schema.js");
+const mobileSchema = readFileSync(existsSync(sibling) ? sibling : path.resolve(
   import.meta.dirname, "..", "..", "..", "Mobile", "src", "lib", "db", "schema.js",
 ), "utf8").replace(/\r/g, "").replace(/\/\/[^\n]*/g, "");
 const mobileTables = [...mobileSchema.matchAll(
