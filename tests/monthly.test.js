@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import ExcelJS from "exceljs";
+import nodemailer from "nodemailer";
 import { entities } from "./fixtures.js";
 import { deliver, dueMonth, mailConfig } from "../Utils/monthlyDelivery.js";
 import { loadReport } from "../Utils/monthlyReport.js";
@@ -16,11 +17,16 @@ test("IST cutoff handles leap years, short months and year rollover", () => {
 
 const env = {
   REPORT_SINGLE_OWNER: "true", REPORT_FROM_EMAIL: "reports@example.org",
-  REPORT_TO_EMAIL: "owner@example.org", RESEND_API_KEY: "test",
+  REPORT_TO_EMAIL: "owner@example.org", SMTP_APP_PASSWORD: "test password",
 };
 test("rejects unconfirmed ownership and multiple recipients", () => {
   assert.throws(() => mailConfig({ ...env, REPORT_SINGLE_OWNER: "" }), /confirmation/);
   assert.throws(() => mailConfig({ ...env, REPORT_TO_EMAIL: "a@example.org,b@example.org" }), /one email/);
+  assert.throws(() => mailConfig({ ...env, SMTP_APP_PASSWORD: "" }), /SMTP_APP_PASSWORD/);
+  assert.deepEqual(mailConfig(env).smtp, {
+    host: "smtp.gmail.com", port: 465, secure: true,
+    auth: { user: env.REPORT_FROM_EMAIL, pass: "testpassword" },
+  });
 });
 
 function ledger() {
@@ -48,13 +54,21 @@ test("month-filtered PDF and workbook sent together once with current balances",
   }
   const report = await loadReport("2026-11");
   const history = ledger();
-  const send = t.mock.fn(async () => Response.json({ id: "test-id" }));
-  await deliver(report, mailConfig(env), history, send);
-  await deliver(report, mailConfig(env), history, send);
-  assert.equal(send.mock.calls.length, 1);
-  const body = JSON.parse(send.mock.calls[0].arguments[1].body);
-  assert.deepEqual(body.to, [env.REPORT_TO_EMAIL]);
-  const [pdf, excel] = body.attachments.map(file => Buffer.from(file.content, "base64"));
+  const offline = nodemailer.createTransport({ streamTransport: true, buffer: true });
+  let mime;
+  const sendMail = t.mock.fn(async message => {
+    const result = await offline.sendMail(message);
+    mime = result.message.toString();
+    assert.deepEqual(result.envelope.to, [env.REPORT_TO_EMAIL]);
+    return { accepted: result.envelope.to, messageId: result.messageId };
+  });
+  await deliver(report, mailConfig(env), history, { sendMail });
+  await deliver(report, mailConfig(env), history, { sendMail });
+  assert.equal(sendMail.mock.calls.length, 1);
+  assert.equal(history.row.status, "accepted");
+  const [pdf, excel] = mime.split(/^--[^\r\n]+/m)
+    .filter(part => /Content-Disposition: attachment/i.test(part))
+    .map(part => Buffer.from(part.split(/\r?\n\r?\n/)[1], "base64"));
   assert.match(pdf.toString("latin1"), /^%PDF-.*%%EOF\s*$/s);
   const book = await new ExcelJS.Workbook().xlsx.load(excel);
   assert.deepEqual(book.worksheets.map(sheet => sheet.name), ["Summary", "Expenses", "Fuel", "Income", "Accounts"]);
@@ -66,9 +80,19 @@ test("month-filtered PDF and workbook sent together once with current balances",
 test("failed sends are not marked accepted or blindly repeated", async t => {
   const report = { month: "2026-12", expenses: [], income: [], fuel: [], accounts: [] };
   const history = ledger();
-  const send = t.mock.fn(async () => new Response(null, { status: 503 }));
-  await assert.rejects(deliver(report, mailConfig(env), history, send), /503/);
+  const sendMail = t.mock.fn(async () => { throw Object.assign(new Error("Rejected"), { responseCode: 550 }); });
+  await assert.rejects(deliver(report, mailConfig(env), history, { sendMail }), /Rejected/);
   assert.equal(history.row.status, "failed");
-  await assert.rejects(deliver(report, mailConfig(env), history, send), /previous delivery/);
-  assert.equal(send.mock.calls.length, 1);
+  assert.equal(history.row.smtpStatus, 550);
+  await assert.rejects(deliver(report, mailConfig(env), history, { sendMail }), /previous delivery/);
+  assert.equal(sendMail.mock.calls.length, 1);
+});
+
+test("ambiguous SMTP disconnect keeps the month reserved", async () => {
+  const report = { month: "2026-12", expenses: [], income: [], fuel: [], accounts: [] };
+  const history = ledger();
+  const transport = { async sendMail() { throw new Error("Disconnected"); } };
+  await assert.rejects(deliver(report, mailConfig(env), history, transport), /Disconnected/);
+  assert.equal(history.row.status, "sending");
+  await assert.rejects(deliver(report, mailConfig(env), history, transport), /previous delivery/);
 });
